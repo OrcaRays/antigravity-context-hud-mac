@@ -15,18 +15,76 @@
  *   Exits cleanly when stdin closes.
  */
 
-import { openSync, readSync, closeSync, readdirSync, readFileSync, watch } from 'node:fs';
-import { join } from 'node:path';
+import fs, { openSync, readSync, closeSync, readdirSync, readFileSync, watch } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
+import { homedir } from 'node:os';
+import { dirname, join, resolve as resolvePath } from 'node:path';
 import { createInterface } from 'node:readline';
 import { DatabaseSync } from 'node:sqlite';
-import {
+import { fileURLToPath } from 'node:url';
+import { estimateSessionCost } from './pricing.mjs';
+
+// Prevent upstream analyzer.mjs from probing macOS TCC-protected user folders
+// (~/Documents, ~/Desktop, ~/Downloads) via workspace scans or transcript
+// realpath checks, eliminating OS folder-access popups while keeping
+// sidecars/context_panel/analyzer.mjs 100% untouched.
+const HOME = homedir();
+const TCC_PROTECTED_DIRS = ['Documents', 'Desktop', 'Downloads'].map((d) => join(HOME, d));
+const BRIDGE_ROOT = resolvePath(dirname(fileURLToPath(import.meta.url)), '..');
+
+function isTccBlockedPath(target) {
+  if (typeof target !== 'string' || !target) return false;
+  const resolved = target.startsWith('/') ? target : resolvePath(target);
+  if (resolved === BRIDGE_ROOT || resolved.startsWith(`${BRIDGE_ROOT}/`)) return false;
+  for (const dir of TCC_PROTECTED_DIRS) {
+    if (resolved === dir || resolved.startsWith(`${dir}/`)) return true;
+  }
+  return false;
+}
+
+function makeEacces(p) {
+  const err = new Error(`EACCES: skipped macOS protected path '${p}'`);
+  err.code = 'EACCES';
+  return err;
+}
+
+const origExistsSync = fs.existsSync;
+const origStatSync = fs.statSync;
+const origLstatSync = fs.lstatSync;
+const origRealpathSync = fs.realpathSync;
+const origReaddirSync = fs.readdirSync;
+const origReadFileSync = fs.readFileSync;
+
+fs.existsSync = (p) => (isTccBlockedPath(p) ? false : origExistsSync(p));
+fs.statSync = (p, ...rest) => {
+  if (isTccBlockedPath(p)) throw makeEacces(p);
+  return origStatSync(p, ...rest);
+};
+fs.lstatSync = (p, ...rest) => {
+  if (isTccBlockedPath(p)) throw makeEacces(p);
+  return origLstatSync(p, ...rest);
+};
+fs.realpathSync = (p, ...rest) => {
+  if (isTccBlockedPath(p)) throw makeEacces(p);
+  return origRealpathSync(p, ...rest);
+};
+fs.readdirSync = (p, ...rest) => {
+  if (isTccBlockedPath(p)) throw makeEacces(p);
+  return origReaddirSync(p, ...rest);
+};
+fs.readFileSync = (p, ...rest) => {
+  if (isTccBlockedPath(p)) throw makeEacces(p);
+  return origReadFileSync(p, ...rest);
+};
+syncBuiltinESMExports();
+
+const {
   ID_RE,
   analyzeConversation,
   findAppDataDirs,
   listRecentConversations,
   statOf,
-} from '../sidecars/context_panel/analyzer.mjs';
-import { estimateSessionCost } from './pricing.mjs';
+} = await import('../sidecars/context_panel/analyzer.mjs');
 
 const POLL_MS = 1500;
 const RECENT_LIMIT = 10;
@@ -274,15 +332,14 @@ async function buildPayload() {
     };
   }
 
-  const targetSummary = getSummaries(target.appData).get(target.id);
-  const workspaceUris = targetSummary?.workspaceUris || [];
-  const fp = `${conversationFingerprint(target.appData, target.id)}|${workspaceUris.join(',')}`;
+  const fp = conversationFingerprint(target.appData, target.id);
   let snap;
   const cachedSnap = snapCache.get(target.id);
   if (cachedSnap && cachedSnap.fp === fp) {
     snap = cachedSnap.data;
   } else {
-    snap = await analyzeConversation(target.appData, target.id, { workspaceUris });
+    // Skip workspace scans to avoid macOS TCC prompts on ~/Documents, ~/Desktop, ~/Downloads.
+    snap = await analyzeConversation(target.appData, target.id, { workspaceUris: [] });
     if (snap.found) {
       if (snapCache.size > 20) snapCache.clear();
       snapCache.set(target.id, { fp, data: snap });

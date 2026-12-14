@@ -36,7 +36,7 @@ Antigravity 2.0's official Sidecar UI API currently only supports right-hand aux
   - Category breakdown (Tool Calls, System & Tools, Agent & Thinking, User Messages, MCP Tools, Skills & Rules)
   - Last-turn & whole-session prompt cache hit rates + compaction count
   - **Est. API Value & Cache Savings** for the active session (auto-synced with public LiteLLM pricing + built-in fallback)
-  - **Auto (Active Tab)** tracking via window title or 1-click pinning to any recent conversation
+  - **Auto (Active Tab)** tracking with **zero macOS permissions** (reads `annotations/*.pbtxt` `last_user_view_time`) or 1-click pinning to any recent conversation
 - **Ultra-Lightweight**: Native Swift binary (`LSUIElement`, no Dock icon) + persistent local NDJSON bridge (~36 MB RAM, ~0.1% CPU idle, zero npm dependencies).
 
 ## Download (Recommended)

@@ -159,7 +159,6 @@ final class BridgeStore: ObservableObject {
     @Published var snapshot: ContextSnapshot?
     @Published var bridgeStatus: String = "Connecting…"
     @Published var switchingToId: String? = nil
-    @Published var hasScreenRecordingPermission: Bool = CGPreflightScreenCaptureAccess()
 
     @Published var autoHideOutsideAntigravity: Bool {
         didSet {
@@ -180,10 +179,6 @@ final class BridgeStore: ObservableObject {
     var onClosePopover: (() -> Void)?
     var onResetPosition: (() -> Void)?
     var onQuit: (() -> Void)?
-    var onRequestWindowTrackingPermission: (() -> Void)?
-    var currentWindowTitleProvider: (() -> String?)?
-
-    private var lastSentWindowTitle: String = ""
 
     private var process: Process?
     private var stdinPipe: Pipe?
@@ -275,19 +270,7 @@ final class BridgeStore: ObservableObject {
 
     func selectAuto() {
         switchingToId = "auto"
-        var payload = ["cmd": "auto"]
-        if let title = currentWindowTitleProvider?(), !title.isEmpty {
-            payload["windowTitle"] = title
-            lastSentWindowTitle = title
-        }
-        sendCommand(payload)
-    }
-
-    func updateWindowTitle(_ title: String) {
-        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, trimmed != lastSentWindowTitle else { return }
-        lastSentWindowTitle = trimmed
-        sendCommand(["cmd": "windowTitle", "title": trimmed])
+        sendCommand(["cmd": "auto"])
     }
 
     func selectSession(_ id: String) {
@@ -429,7 +412,7 @@ struct DetailPopoverView: View {
                     .font(.system(size: 13, weight: .semibold))
                 let modeLabel = snap?.mode == "pinned"
                     ? "Pinned"
-                    : (snap?.autoSource == "window" ? "Auto · Window" : "Auto · Latest")
+                    : (snap?.autoSource == "active" ? "Auto · Active Tab" : "Auto · Latest")
                 Text("\(formatCap(limit)) compaction cap · \(modeLabel)")
                     .font(.system(size: 10.5))
                     .foregroundColor(.secondary)
@@ -584,35 +567,12 @@ struct DetailPopoverView: View {
                             Image(systemName: "checkmark")
                                 .font(.system(size: 9, weight: .bold))
                         }
-                        Text(store.hasScreenRecordingPermission ? "Auto (Active Tab)" : "Auto (Latest)")
+                        Text("Auto (Active Tab)")
                             .font(.system(size: 10.5, weight: .medium))
                     }
                 }
                 .buttonStyle(.borderless)
                 .foregroundColor(snap?.mode != "pinned" ? usageColor(for: 0, isLight: isLight) : .secondary)
-            }
-
-            if !store.hasScreenRecordingPermission {
-                Button(action: { store.onRequestWindowTrackingPermission?() }) {
-                    HStack(spacing: 5) {
-                        Image(systemName: "macwindow.on.rectangle")
-                            .font(.system(size: 10))
-                        Text("Enable Active-Tab Auto-Follow (Screen Recording)")
-                            .font(.system(size: 10, weight: .medium))
-                            .lineLimit(1)
-                        Spacer()
-                        Image(systemName: "chevron.right")
-                            .font(.system(size: 9))
-                    }
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 5)
-                    .foregroundColor(isLight ? Color(hex: "#0369a1") : Color(hex: "#38bdf8"))
-                    .background(
-                        RoundedRectangle(cornerRadius: 6)
-                            .fill((isLight ? Color(hex: "#0284c7") : Color(hex: "#38bdf8")).opacity(0.12))
-                    )
-                }
-                .buttonStyle(.plain)
             }
 
             ScrollView {
@@ -734,7 +694,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var isDetailVisible = false
     private var globalClickMonitor: Any?
     private var localKeyMonitor: Any?
-    private var windowTitleTimer: Timer?
     private var statusItem: NSStatusItem!
     private var hostingView: NSHostingView<PillHUDView>!
     private var cancellables = Set<AnyCancellable>()
@@ -757,8 +716,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         store.onClosePopover = { [weak self] in self?.hideDetailPanel() }
         store.onResetPosition = { [weak self] in self?.resetPanelPosition() }
         store.onQuit = { NSApp.terminate(nil) }
-        store.onRequestWindowTrackingPermission = { [weak self] in self?.requestWindowTrackingPermission() }
-        store.currentWindowTitleProvider = { [weak self] in self?.frontmostAntigravityWindowTitle() }
 
         setupStatusItem()
         setupPanel()
@@ -766,53 +723,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         observeActiveApp()
 
         store.start()
-        startWindowTitleTracking()
         updateHUDVisibility()
-    }
-
-    private func frontmostAntigravityWindowTitle() -> String? {
-        let opts: CGWindowListOption = [.optionOnScreenOnly, .excludeDesktopElements]
-        guard let list = CGWindowListCopyWindowInfo(opts, kCGNullWindowID) as? [[String: Any]] else {
-            return nil
-        }
-        for w in list {
-            let owner = (w[kCGWindowOwnerName as String] as? String) ?? ""
-            guard owner == "Antigravity" else { continue }
-            let layer = (w[kCGWindowLayer as String] as? Int) ?? -1
-            guard layer == 0 else { continue }
-            if let name = w[kCGWindowName as String] as? String, !name.isEmpty, name != "Antigravity" {
-                return name
-            }
-        }
-        return nil
-    }
-
-    private func startWindowTitleTracking() {
-        windowTitleTimer?.invalidate()
-        windowTitleTimer = Timer.scheduledTimer(withTimeInterval: 0.6, repeats: true) { [weak self] _ in
-            self?.syncWindowTitleIfNeeded()
-        }
-        syncWindowTitleIfNeeded()
-    }
-
-    private func requestWindowTrackingPermission() {
-        CGRequestScreenCaptureAccess()
-        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
-            NSWorkspace.shared.open(url)
-        }
-    }
-
-    private func syncWindowTitleIfNeeded() {
-        let granted = CGPreflightScreenCaptureAccess()
-        if store.hasScreenRecordingPermission != granted {
-            store.hasScreenRecordingPermission = granted
-        }
-        let front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""
-        let own = Bundle.main.bundleIdentifier ?? ""
-        guard front == antigravityBundleID || front == own || !store.autoHideOutsideAntigravity else { return }
-        if let title = frontmostAntigravityWindowTitle() {
-            store.updateWindowTitle(title)
-        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -1095,7 +1006,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func activeAppChanged() {
         updateHUDVisibility()
-        syncWindowTitleIfNeeded()
     }
 
     private func updateHUDVisibility() {

@@ -15,13 +15,14 @@
  *   Exits cleanly when stdin closes.
  */
 
-import { openSync, readSync, closeSync } from 'node:fs';
+import { openSync, readSync, closeSync, readdirSync, readFileSync, watch } from 'node:fs';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { DatabaseSync } from 'node:sqlite';
 import {
   ID_RE,
   analyzeConversation,
+  findAppDataDirs,
   listRecentConversations,
   statOf,
 } from '../sidecars/context_panel/analyzer.mjs';
@@ -31,11 +32,12 @@ const POLL_MS = 1500;
 const RECENT_LIMIT = 10;
 
 let pinnedId = null;
-let currentWindowTitle = '';
 let lastSig = '';
 let busy = false;
 let pendingForce = false;
 let shuttingDown = false;
+const annotationWatchers = [];
+let watchDebounceTimer = null;
 
 const titleCache = new Map(); // convId -> { fp, title }
 const snapCache = new Map(); // convId -> { fp, data }
@@ -152,38 +154,72 @@ function readConversationTitle(appData, convId, summaries) {
   return title;
 }
 
-function findSessionByWindowTitle(winTitle, allRaw, getSummaries) {
-  if (!winTitle || typeof winTitle !== 'string') return null;
-  const cleaned = winTitle.trim();
-  if (!cleaned || cleaned === 'Antigravity') return null;
+function parseAnnotationPbtxt(text) {
+  if (typeof text !== 'string' || !text) return { viewNs: 0n, title: '' };
+  let viewNs = 0n;
+  const viewMatch = text.match(/last_user_view_time:\s*\{\s*seconds:\s*(\d+)(?:\s+nanos:\s*(\d+))?/);
+  if (viewMatch) {
+    const sec = BigInt(viewMatch[1]);
+    const nanos = viewMatch[2] ? BigInt(viewMatch[2]) : 0n;
+    viewNs = sec * 1_000_000_000n + nanos;
+  }
+  let title = '';
+  const titleMatch = text.match(/title:\s*"((?:\\.|[^"\\])*)"/);
+  if (titleMatch) {
+    title = titleMatch[1].replace(/\\"/g, '"').replace(/\\\\/g, '\\').trim();
+  }
+  return { viewNs, title };
+}
 
-  // Antigravity window titles look like "<Session Title> - <Workspace>" (sometimes truncated with "...").
-  const prefix = cleaned.split(' - ')[0].trim();
-  const prefixNoEllipsis = prefix.replace(/(?:\.\.\.|…)+$/, '').trim();
-  if (!prefixNoEllipsis) return null;
-
-  // Search across all appData summary maps (even older sessions not in top 30 by mtime).
-  const appDataDirs = [...new Set(allRaw.map((r) => r.appData))];
+function findLatestViewedSession(appDataDirs, getSummaries) {
   let best = null;
-  let bestScore = -1;
-  let bestTime = '';
-
   for (const appData of appDataDirs) {
+    const annDir = join(appData, 'annotations');
+    let entries;
+    try {
+      entries = readdirSync(annDir);
+    } catch {
+      continue;
+    }
+
+    const candidates = [];
+    for (const name of entries) {
+      if (!name.endsWith('.pbtxt')) continue;
+      const id = name.slice(0, -6);
+      if (!ID_RE.test(id)) continue;
+      const fullPath = join(annDir, name);
+      const st = statOf(fullPath);
+      if (!st.isFile || st.size <= 0) continue;
+      candidates.push({ id, fullPath, mtimeMs: st.mtime });
+    }
+    if (candidates.length === 0) continue;
+
+    candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
     const summaries = getSummaries(appData);
-    for (const [id, meta] of summaries.entries()) {
-      if (meta.isSubagent || !meta.title) continue;
-      let score = -1;
-      if (meta.title === prefix || meta.title === cleaned) {
-        score = 3;
-      } else if (prefixNoEllipsis.length >= 4 && meta.title.startsWith(prefixNoEllipsis)) {
-        score = 2;
-      } else if (meta.title.length >= 4 && cleaned.startsWith(meta.title)) {
-        score = 1;
+    const top = candidates.slice(0, 12);
+
+    for (const item of top) {
+      if (summaries.get(item.id)?.isSubagent) continue;
+      let text = '';
+      try {
+        text = readFileSync(item.fullPath, 'utf8');
+      } catch {
+        continue;
       }
-      if (score > bestScore || (score === bestScore && score > 0 && meta.lastModified > bestTime)) {
-        bestScore = score;
-        bestTime = meta.lastModified;
-        best = { id, appData };
+      const { viewNs, title } = parseAnnotationPbtxt(text);
+      if (viewNs <= 0n) continue;
+      if (
+        !best ||
+        viewNs > best.viewNs ||
+        (viewNs === best.viewNs && item.mtimeMs > best.mtimeMs)
+      ) {
+        best = {
+          id: item.id,
+          appData,
+          viewNs,
+          mtimeMs: item.mtimeMs,
+          annotationTitle: title,
+        };
       }
     }
   }
@@ -193,6 +229,7 @@ function findSessionByWindowTitle(winTitle, allRaw, getSummaries) {
 async function buildPayload() {
   // Fetch extra candidates so filtering out subagents still leaves RECENT_LIMIT real conversations.
   const allRaw = listRecentConversations(RECENT_LIMIT * 3);
+  const appDataDirs = [...new Set([...findAppDataDirs(), ...allRaw.map((r) => r.appData)])];
   const summaryByAppData = new Map();
   const getSummaries = (appData) => {
     if (!summaryByAppData.has(appData)) {
@@ -216,11 +253,11 @@ async function buildPayload() {
   if (pinnedId && ID_RE.test(pinnedId)) {
     target = recentRaw.find((r) => r.id === pinnedId) || allRaw.find((r) => r.id === pinnedId) || null;
   }
-  if (!target && !pinnedId && currentWindowTitle) {
-    const matched = findSessionByWindowTitle(currentWindowTitle, allRaw, getSummaries);
-    if (matched) {
-      target = matched;
-      autoSource = 'window';
+  if (!target && !pinnedId) {
+    const viewed = findLatestViewedSession(appDataDirs, getSummaries);
+    if (viewed) {
+      target = viewed;
+      autoSource = 'active';
     }
   }
   if (!target) {
@@ -252,11 +289,39 @@ async function buildPayload() {
     }
   }
   if (!snap.found) {
+    // Brand-new or empty conversation detected via annotations/*.pbtxt before transcript exists.
+    const emptyTitle =
+      target.annotationTitle ||
+      readConversationTitle(target.appData, target.id, getSummaries(target.appData)) ||
+      'New Conversation';
+    const recentWithEmpty = recent.some((r) => r.id === target.id)
+      ? recent
+      : [{ id: target.id, title: emptyTitle, mtime: Math.round(target.mtimeMs || Date.now()) }, ...recent].slice(
+          0,
+          RECENT_LIMIT
+        );
     return {
-      found: false,
+      found: true,
       mode: pinnedId ? 'pinned' : 'auto',
+      autoSource,
       pinnedId,
-      recent,
+      conversationId: target.id,
+      title: emptyTitle,
+      modelId: '',
+      modelLabel: 'New Conversation',
+      usedTokens: 0,
+      contextLimit: 512000,
+      freeSpace: 512000,
+      percent: 0,
+      limitSource: 'default',
+      cacheHitRatio: 0,
+      sessionCacheHitRatio: 0,
+      compactionCount: 0,
+      totalSavedTokens: 0,
+      stepCount: 0,
+      cost: estimateSessionCost('', null),
+      breakdown: [],
+      recent: recentWithEmpty,
       updatedAt: Date.now(),
     };
   }
@@ -356,16 +421,7 @@ rl.on('line', (line) => {
     const msg = JSON.parse(trimmed);
     if (msg.cmd === 'auto') {
       pinnedId = null;
-      if (typeof msg.windowTitle === 'string') {
-        currentWindowTitle = msg.windowTitle.trim();
-      }
       tick(true);
-    } else if (msg.cmd === 'windowTitle' && typeof msg.title === 'string') {
-      const next = msg.title.trim();
-      if (next !== currentWindowTitle) {
-        currentWindowTitle = next;
-        if (!pinnedId) tick(true);
-      }
     } else if (msg.cmd === 'select' && typeof msg.id === 'string' && ID_RE.test(msg.id)) {
       pinnedId = msg.id;
       tick(true);
@@ -378,8 +434,36 @@ rl.on('line', (line) => {
 });
 rl.on('close', () => {
   shuttingDown = true;
+  for (const w of annotationWatchers) {
+    try {
+      w.close();
+    } catch {}
+  }
+  if (watchDebounceTimer) clearTimeout(watchDebounceTimer);
   if (!busy) process.exit(0);
 });
 
+function startAnnotationWatchers() {
+  for (const appData of findAppDataDirs()) {
+    const annDir = join(appData, 'annotations');
+    try {
+      const watcher = watch(annDir, (_eventType, filename) => {
+        if (filename && !String(filename).endsWith('.pbtxt')) return;
+        if (pinnedId || shuttingDown) return;
+        if (watchDebounceTimer) clearTimeout(watchDebounceTimer);
+        watchDebounceTimer = setTimeout(() => {
+          watchDebounceTimer = null;
+          if (!pinnedId && !shuttingDown) tick(false);
+        }, 80);
+      });
+      watcher.on('error', () => {});
+      annotationWatchers.push(watcher);
+    } catch {
+      // Directory may not exist yet; polling interval still covers it.
+    }
+  }
+}
+
+startAnnotationWatchers();
 tick(true);
 setInterval(() => tick(false), POLL_MS);
